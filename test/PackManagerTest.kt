@@ -3,12 +3,17 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import r3.content.BinaryContent
 import r3.content.ContentMeta
+import r3.org.json.JSONArray
+import r3.org.json.JSONObject
 import r3.pack.BinaryPack
 import r3.pack.PackMap
+import r3.pack.RAMPack
 import r3.source.FileSink
 import r3.source.FileSource
 import java.io.DataOutputStream
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URI
 
 class PackManagerTest {
 
@@ -106,5 +111,130 @@ class PackManagerTest {
 		val convertedMap = PackMap(convertedPack)
 		assertEquals(2, convertedPack.count())
 		assertEquals("Legacy File 1", convertedMap["old1.txt"]?.createInputStream()?.use { it.readBytes().decodeToString() })
+	}
+
+	private data class HttpResult(val status: Int, val body: String, val csp: String?)
+
+	private fun httpGet(port: Int, path: String): HttpResult {
+		val conn = URI("http://localhost:$port$path").toURL().openConnection() as HttpURLConnection
+		conn.requestMethod = "GET"
+		conn.connectTimeout = 5000
+		conn.readTimeout = 5000
+		return try {
+			val status = conn.responseCode
+			val stream = if (status < 400) conn.inputStream else conn.errorStream
+			val body = stream?.use { it.readBytes().decodeToString() } ?: ""
+			HttpResult(status, body, conn.getHeaderField("Content-Security-Policy"))
+		} finally {
+			conn.disconnect()
+		}
+	}
+
+	@Test
+	fun testPackViewServerWebsitePackEndpoints() {
+		val pack = RAMPack(
+			listOf(
+				BinaryContent("<html><body>Site Home</body></html>".toByteArray(), "index.html", "html"),
+				BinaryContent(byteArrayOf(1, 2, 3, 4), "photo.jpg", "jpg")
+			)
+		)
+		val ws = createPackViewServer(pack, packName = "sample-site.pack")
+		ws.start(0, true)
+		try {
+			val port = ws.listeningPort
+			val viewerRes = httpGet(port, "/__pack_viewer__")
+			assertEquals(200, viewerRes.status)
+			assertTrue(viewerRes.body.contains("""<meta name="graffiti-pack-viewer" content="true">"""))
+			assertTrue(viewerRes.body.contains("choiceView"))
+			assertTrue(viewerRes.body.contains("directoryView"))
+			assertTrue(viewerRes.body.contains("slideshowView"))
+			assertTrue(viewerRes.body.contains("View as Website"))
+			assertTrue(viewerRes.body.contains("Directory View"))
+			assertTrue(viewerRes.csp?.contains("connect-src 'self'") == true)
+
+			val infoRes = httpGet(port, "/__pack_viewer_info__")
+			assertEquals(200, infoRes.status)
+			assertEquals("sample-site.pack", JSONObject(infoRes.body).getString("name"))
+
+			val listRes = httpGet(port, "/pack_list")
+			assertEquals(200, listRes.status)
+			val listJson = JSONArray(listRes.body)
+			val paths = (0 until listJson.length()).map { listJson.getJSONObject(it).getString("path") }
+			assertTrue(paths.containsAll(listOf("index.html", "photo.jpg")))
+
+			val siteRes = httpGet(port, "/index.html")
+			assertEquals(200, siteRes.status)
+			assertTrue(siteRes.body.contains("Site Home"))
+		} finally {
+			ws.stop()
+		}
+	}
+
+	@Test
+	fun testPackViewServerFallbackWithoutIndexHtml() {
+		val pack = RAMPack(
+			listOf(
+				BinaryContent("Hello Notes".toByteArray(), "notes.txt", "txt")
+			)
+		)
+		val ws = createPackViewServer(pack, packName = "notes.pack")
+		ws.start(0, true)
+		try {
+			val port = ws.listeningPort
+			val viewerRes = httpGet(port, "/__pack_viewer__")
+			assertEquals(200, viewerRes.status)
+			assertTrue(viewerRes.body.contains("graffiti-pack-viewer"))
+
+			val indexRes = httpGet(port, "/index.html")
+			assertEquals(200, indexRes.status)
+			assertTrue(indexRes.body.contains("graffiti-pack-viewer"))
+
+			val notesRes = httpGet(port, "/notes.txt")
+			assertEquals(200, notesRes.status)
+			assertEquals("Hello Notes", notesRes.body)
+		} finally {
+			ws.stop()
+		}
+	}
+
+	@Test
+	fun testPackViewServerTemplateOverridePreservesPackList() {
+		val pack = RAMPack(
+			listOf(
+				BinaryContent("Pack Index".toByteArray(), "index.html", "html"),
+				BinaryContent("hello".toByteArray(), "media.txt", "txt")
+			)
+		)
+		val templatePack = RAMPack(
+			listOf(
+				BinaryContent("Custom Template".toByteArray(), "index.html", "html")
+			)
+		)
+		val ws = createPackViewServer(
+			pack,
+			templatePack = templatePack,
+			override = true,
+			packName = "custom.pack"
+		)
+		ws.start(0, true)
+		try {
+			val port = ws.listeningPort
+			val indexRes = httpGet(port, "/index.html")
+			assertEquals(200, indexRes.status)
+			assertEquals("Custom Template", indexRes.body)
+
+			val listRes = httpGet(port, "/pack_list")
+			assertEquals(200, listRes.status)
+			val listJson = JSONArray(listRes.body)
+			assertEquals(2, listJson.length())
+			val paths = (0 until listJson.length()).map { listJson.getJSONObject(it).getString("path") }
+			assertTrue(paths.containsAll(listOf("media.txt", "index.html")))
+
+			val viewerRes = httpGet(port, "/__pack_viewer__")
+			assertEquals(200, viewerRes.status)
+			assertTrue(viewerRes.body.contains("graffiti-pack-viewer"))
+		} finally {
+			ws.stop()
+		}
 	}
 }

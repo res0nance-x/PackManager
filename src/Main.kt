@@ -4,7 +4,7 @@ import r3.content.FileContent
 import r3.encryption.EncryptedSink
 import r3.encryption.EncryptedSource
 import r3.hash.hash256
-import r3.http.HandlerFactory
+import r3.http.PackViewer
 import r3.http.WebServer
 import r3.math.EncryptedSequence
 import r3.pack.*
@@ -155,8 +155,12 @@ fun main(args: Array<String>) {
 				when (args[i]) {
 					"-t", "--template" -> {
 						if (i + 1 < args.size) {
-							val tFile = File(args[++i])
-							templatePack = loadTemplatePack(tFile)
+							val tArg = args[++i]
+							templatePack = if (tArg.equals("playlist", ignoreCase = true)) {
+								null
+							} else {
+								loadTemplatePack(File(tArg))
+							}
 						}
 					}
 
@@ -186,7 +190,7 @@ fun main(args: Array<String>) {
 				return
 			}
 			val pack = openPackFile(packFile, passwordStr, "view")
-			viewPack(pack, templatePack, overrideTemplate)
+			viewPack(pack, templatePack, overrideTemplate, packName = packFile.name)
 		}
 
 		"--list" -> {
@@ -304,15 +308,12 @@ private fun readPassword(prompt: String = "Enter password: "): String {
 	return readlnOrNull() ?: ""
 }
 
-fun getDefaultTemplatePack(): Pack {
-	val resourcePath = "playlist/index.html"
-	val stream = Thread.currentThread().contextClassLoader?.getResourceAsStream(resourcePath)
-		?: ClassLoader.getSystemResourceAsStream(resourcePath)
-	val bytes = stream?.use { it.readBytes() }
-		?: error("Failed to load default playlist template resource from classpath ($resourcePath)")
+const val PACK_VIEWER_PATH = PackViewer.VIEWER_PATH
+const val PACK_VIEWER_INFO_PATH = PackViewer.INFO_PATH
 
-	return RAMPack(listOf(BinaryContent(bytes, "index.html", "html")))
-}
+fun loadDefaultViewerContent(): BinaryContent = PackViewer.loadViewerContent()
+
+fun getDefaultTemplatePack(): Pack = PackViewer.createDefaultTemplatePack()
 
 private fun loadTemplatePack(file: File): Pack? {
 	if (file.name.equals("playlist", ignoreCase = true)) {
@@ -474,25 +475,39 @@ fun accessEncryptedBinaryPack(src: Source, pass: Password256): Pack {
 	return BinaryPack.open(encryptedSrc)
 }
 
-fun viewPack(pack: Pack, templatePack: Pack? = null, override: Boolean = false) {
+fun createPackViewServer(
+	pack: Pack,
+	templatePack: Pack? = null,
+	override: Boolean = false,
+	packName: String = "Pack Viewer"
+): WebServer {
 	val tmpDir = File(System.getProperty("java.io.tmpdir"))
 	val ws = WebServer(null, 0, tmpDir)
-	ws.handlers.add(HandlerFactory.createLogRouter())
-	ws.handlers.add(HandlerFactory.createWelcomeHandler())
-	if (override && templatePack != null) {
-		ws.handlers.add(HandlerFactory.createPackHandler(templatePack))
-		ws.handlers.add(HandlerFactory.createPackHandler(pack))
-	} else {
-		ws.handlers.add(HandlerFactory.createPackHandler(pack))
-		if (templatePack != null) {
-			ws.handlers.add(HandlerFactory.createPackHandler(templatePack))
-		}
-	}
-	ws.handlers.add(HandlerFactory.createPackHandler(getDefaultTemplatePack()))
+	ws.handlers.addAll(
+		PackViewer.createHandlers(
+			pack = pack,
+			packName = packName,
+			loose = true,
+			templatePack = templatePack,
+			overrideTemplate = override
+		)
+	)
+	return ws
+}
+
+fun viewPack(
+	pack: Pack,
+	templatePack: Pack? = null,
+	override: Boolean = false,
+	packName: String = "Pack Viewer"
+) {
+	val ws = createPackViewServer(pack, templatePack, override, packName)
+	val initialPath = if (templatePack == null) PACK_VIEWER_PATH else "/"
 	thread {
 		ws.start(0, false)
 		val port = ws.listeningPort
-		println("Web server started at http://localhost:$port/")
-		Desktop.getDesktop().browse(URI("http://localhost:$port/"))
+		val url = "http://localhost:$port$initialPath"
+		println("Web server started at $url")
+		Desktop.getDesktop().browse(URI(url))
 	}
 }
